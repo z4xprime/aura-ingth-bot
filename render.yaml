@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: aura-ingth-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: WEBHOOK_URL
+        sync: false
+      - key: GROUP_CHAT_ID
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
