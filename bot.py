@@ -1,13 +1,7 @@
 """
 AURA // INGTH — AI Creator Growth Bot (@AuraIngthBot)
-Features:
-  - 3:1 Fair Support Credit System + Group Link Gatekeeper
-  - Gemini Flash Vision AI Screenshot Proof Verifier (anti-duplicate + anti-spam)
-  - AI Hook, Caption & Retention Coach (/coach)
-  - Niche-Matched Collab Matchmaker (/collab)
-  - Top Supporters Leaderboard (/top) & Admin Power Hour Alert (/powerhour)
-  - Dual DB: Supabase REST (24/7 Render Cloud) OR local SQLite (Termux/Local testing)
-  - Auto-mode: Webhook (Render Free Web Service) OR Polling (Local/Termux)
+Upgraded with 5-Key Gemini Auto-Failover Pool, Live Quota/Health Monitor (/aistatus),
+and Fastest-Model Cascade (gemini-2.5-flash-lite -> gemini-2.5-flash -> gemini-2.0-flash).
 """
 
 import asyncio
@@ -18,6 +12,8 @@ import logging
 import os
 import re
 import sqlite3
+import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -50,8 +46,16 @@ logger = logging.getLogger("AuraIngthBot")
 # CONFIGURATION
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
+# Fastest models first (supports both Text & Vision)
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_MODELS",
+        "gemini-2.5-flash-lite,gemini-2.5-flash,gemini-2.0-flash",
+    ).split(",")
+    if m.strip()
+]
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
@@ -81,6 +85,224 @@ VIDEO_URL_PATTERN = re.compile(
     r"(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)[^\s]+))",
     re.IGNORECASE,
 )
+
+
+# ==============================================================================
+# 5-KEY GEMINI POOL WITH AUTO-FAILOVER, COOLDOWN & HEALTH CHECKER
+# ==============================================================================
+@dataclass
+class KeySlot:
+    name: str
+    key: str
+    status: str = "READY"          # READY | OK | COOLDOWN | INVALID | ERROR
+    cooldown_until: float = 0.0
+    ok_count: int = 0
+    fail_count: int = 0
+    last_latency_ms: int = 0
+    last_model: str = ""
+    last_error: str = ""
+
+    @property
+    def masked(self) -> str:
+        if len(self.key) <= 10:
+            return "***"
+        return f"{self.key[:5]}…{self.key[-4:]}"
+
+    def is_available(self) -> bool:
+        if self.status == "INVALID":
+            return False
+        return time.time() >= self.cooldown_until
+
+
+class GeminiKeyPool:
+    def __init__(self) -> None:
+        self.slots: List[KeySlot] = []
+        self._rr_index = 0
+        self._load_keys()
+
+    def _load_keys(self) -> None:
+        seen = set()
+        # 1. Load GEMINI_API_KEY_1 .. GEMINI_API_KEY_5
+        for i in range(1, 6):
+            val = os.getenv(f"GEMINI_API_KEY_{i}", "").strip()
+            if val and val not in seen:
+                self.slots.append(KeySlot(name=f"KEY_{i}", key=val))
+                seen.add(val)
+
+        # 2. Also support comma-separated GEMINI_API_KEYS or single GEMINI_API_KEY
+        extra_raw = os.getenv("GEMINI_API_KEYS", "")
+        if os.getenv("GEMINI_API_KEY", "").strip():
+            extra_raw = f"{os.getenv('GEMINI_API_KEY').strip()},{extra_raw}"
+        for idx, raw in enumerate(extra_raw.split(","), start=1):
+            val = raw.strip()
+            if val and val not in seen:
+                self.slots.append(KeySlot(name=f"KEY_EXTRA_{idx}", key=val))
+                seen.add(val)
+
+        logger.info(
+            "GeminiKeyPool loaded %d key(s) | Models: %s",
+            len(self.slots),
+            ", ".join(GEMINI_MODELS),
+        )
+
+    def _ordered_slots(self) -> List[KeySlot]:
+        if not self.slots:
+            return []
+        n = len(self.slots)
+        start = self._rr_index % n
+        self._rr_index = (self._rr_index + 1) % n
+        return self.slots[start:] + self.slots[:start]
+
+    async def generate(self, payload: Dict[str, Any], timeout: int = 30) -> str:
+        if not self.slots:
+            raise RuntimeError("Koi bhi GEMINI_API_KEY_1..5 set nahi hai.")
+
+        last_err = "All Gemini keys failed or hit quota."
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for model in GEMINI_MODELS:
+                for slot in self._ordered_slots():
+                    if not slot.is_available():
+                        continue
+
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{model}:generateContent?key={slot.key}"
+                    )
+                    t0 = time.perf_counter()
+                    try:
+                        r = await client.post(url, json=payload)
+                        latency_ms = int((time.perf_counter() - t0) * 1000)
+
+                        if r.status_code == 200:
+                            data = r.json()
+                            text = (
+                                data["candidates"][0]["content"]["parts"][0]["text"]
+                                .strip()
+                            )
+                            slot.status = "OK"
+                            slot.cooldown_until = 0.0
+                            slot.ok_count += 1
+                            slot.last_latency_ms = latency_ms
+                            slot.last_model = model
+                            slot.last_error = ""
+                            return text
+
+                        if r.status_code == 429:
+                            slot.status = "COOLDOWN"
+                            slot.cooldown_until = time.time() + 65
+                            slot.fail_count += 1
+                            slot.last_error = f"429 Quota ({model})"
+                            last_err = slot.last_error
+                            logger.warning(
+                                "%s hit 429 quota on %s -> shifting to next key",
+                                slot.name,
+                                model,
+                            )
+                            continue
+
+                        if r.status_code in (401, 403):
+                            slot.status = "INVALID"
+                            slot.fail_count += 1
+                            slot.last_error = f"{r.status_code} Invalid/Disabled Key"
+                            last_err = slot.last_error
+                            logger.error("%s invalid (%d)", slot.name, r.status_code)
+                            continue
+
+                        if r.status_code == 404:
+                            # Model unavailable on this endpoint -> move to next model
+                            last_err = f"404 Model {model} not available"
+                            break
+
+                        slot.status = "ERROR"
+                        slot.cooldown_until = time.time() + 20
+                        slot.fail_count += 1
+                        slot.last_error = f"HTTP {r.status_code}"
+                        last_err = slot.last_error
+
+                    except Exception as exc:
+                        slot.status = "ERROR"
+                        slot.cooldown_until = time.time() + 15
+                        slot.fail_count += 1
+                        slot.last_error = str(exc)[:60]
+                        last_err = slot.last_error
+
+        raise RuntimeError(last_err)
+
+    async def probe_all_keys(self) -> List[str]:
+        """Runs a live lightweight 1-word check on every configured key."""
+        if not self.slots:
+            return ["❌ Koi Gemini API key configured nahi hai."]
+
+        model = GEMINI_MODELS[0]
+        test_payload = {
+            "contents": [{"parts": [{"text": "Reply with OK"}]}],
+            "generationConfig": {"maxOutputTokens": 4, "temperature": 0},
+        }
+        lines = [f"⚡ <b>Live Key Probe</b> (Model: <code>{model}</code>)\n"]
+        async with httpx.AsyncClient(timeout=15) as client:
+            for slot in self.slots:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{model}:generateContent?key={slot.key}"
+                )
+                t0 = time.perf_counter()
+                try:
+                    r = await client.post(url, json=test_payload)
+                    ms = int((time.perf_counter() - t0) * 1000)
+                    if r.status_code == 200:
+                        slot.status = "OK"
+                        slot.cooldown_until = 0.0
+                        slot.last_latency_ms = ms
+                        slot.last_model = model
+                        slot.last_error = ""
+                        lines.append(f"✅ <b>{slot.name}</b> (<code>{slot.masked}</code>) — Working ({ms}ms)")
+                    elif r.status_code == 429:
+                        slot.status = "COOLDOWN"
+                        slot.cooldown_until = time.time() + 65
+                        slot.last_error = "429 Quota Full"
+                        lines.append(f"⏳ <b>{slot.name}</b> (<code>{slot.masked}</code>) — Quota Full (429)")
+                    elif r.status_code in (401, 403):
+                        slot.status = "INVALID"
+                        slot.last_error = f"HTTP {r.status_code} Invalid"
+                        lines.append(f"❌ <b>{slot.name}</b> (<code>{slot.masked}</code>) — Invalid Key ({r.status_code})")
+                    else:
+                        slot.status = "ERROR"
+                        slot.last_error = f"HTTP {r.status_code}"
+                        lines.append(f"⚠️ <b>{slot.name}</b> (<code>{slot.masked}</code>) — HTTP {r.status_code}")
+                except Exception as exc:
+                    slot.status = "ERROR"
+                    slot.last_error = str(exc)[:40]
+                    lines.append(f"⚠️ <b>{slot.name}</b> (<code>{slot.masked}</code>) — Timeout/Err")
+        return lines
+
+    def format_status(self) -> str:
+        if not self.slots:
+            return "❌ Koi bhi <code>GEMINI_API_KEY_1..5</code> set nahi hai."
+        now = time.time()
+        lines = [
+            "◈ <b>AURA // INGTH — Gemini 5-Key Pool</b>",
+            f"• <b>Fastest Model Cascade:</b> <code>{' → '.join(GEMINI_MODELS)}</code>\n",
+        ]
+        for slot in self.slots:
+            if slot.status == "INVALID":
+                badge = "❌ INVALID"
+            elif slot.cooldown_until > now:
+                rem = int(slot.cooldown_until - now)
+                badge = f"⏳ COOLDOWN ({rem}s)"
+            elif slot.status == "OK":
+                badge = f"✅ ACTIVE ({slot.last_latency_ms}ms)"
+            else:
+                badge = f"🟢 {slot.status}"
+            err = f" | {slot.last_error}" if slot.last_error else ""
+            lines.append(
+                f"• <b>{slot.name}</b> (<code>{slot.masked}</code>): {badge} "
+                f"[OK:{slot.ok_count} / Fail:{slot.fail_count}]{err}"
+            )
+        lines.append("\nTip: Live quota check ke liye bhejo <code>/aistatus check</code>")
+        return "\n".join(lines)
+
+
+gemini_pool = GeminiKeyPool()
 
 
 # ==============================================================================
@@ -299,7 +521,6 @@ class Database:
                 r.raise_for_status()
                 rows = r.json()
                 if len(rows) < limit and niche:
-                    # Fallback to latest across all niches if niche queue is small
                     r2 = await client.get(
                         f"{SUPABASE_URL}/rest/v1/videos",
                         headers=self._sb_headers(),
@@ -435,34 +656,17 @@ db = Database()
 
 
 # ==============================================================================
-# GEMINI AI ENGINE (Text + Vision via Lightweight REST API)
+# AI HELPER FUNCTIONS (Uses 5-Key Pool Automatically)
 # ==============================================================================
 async def gemini_text(prompt: str) -> str:
-    if not GEMINI_API_KEY:
-        return "⚠️ GEMINI_API_KEY set nahi hai. Admin se contact karein."
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 600},
     }
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.post(url, json=payload)
-        r.raise_for_status()
-        data = r.json()
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    return await gemini_pool.generate(payload, timeout=25)
 
 
 async def gemini_verify_screenshot(image_bytes: bytes) -> Dict[str, Any]:
-    if not GEMINI_API_KEY:
-        return {"approved": False, "reason": "GEMINI_API_KEY missing on server."}
-
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
     b64_img = base64.b64encode(image_bytes).decode("utf-8")
     instruction = (
         "You are the strict anti-spam AI verifier for AURA // INGTH creator community. "
@@ -486,14 +690,11 @@ async def gemini_verify_screenshot(image_bytes: bytes) -> Dict[str, Any]:
             "responseMimeType": "application/json",
         },
     }
-    async with httpx.AsyncClient(timeout=35) as client:
-        r = await client.post(url, json=payload)
-        r.raise_for_status()
-        raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-        try:
-            return json.loads(raw_text)
-        except json.JSONDecodeError:
-            return {"approved": False, "reason": "Screenshot clear nahi tha, dobara bhejo."}
+    raw_text = await gemini_pool.generate(payload, timeout=30)
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError:
+        return {"approved": False, "reason": "Screenshot clear nahi tha, dobara bhejo."}
 
 
 # ==============================================================================
@@ -606,14 +807,13 @@ async def cmd_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "✧ Apna <b>Like + Meaningful Comment</b> wala screenshot seedha is chat me "
-        "<b>Photo</b> ke roop me bhejo. AI 5 second me verify karke <b>+1 Credit</b> add kar dega!"
+        "<b>Photo</b> ke roop me bhejo. AI verify karke <b>+1 Credit</b> add kar dega!"
     )
 
 
 async def handle_proof_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user or not update.message.photo:
         return
-    # Only verify proof screenshots in private DM to keep group clean
     if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE:
         return
 
@@ -752,7 +952,9 @@ async def cmd_coach(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     try:
         reply = await gemini_text(prompt)
-        await wait_msg.edit_text(f"❖ <b>AURA // INGTH AI Coach</b>\n\n{reply}", parse_mode=ParseMode.HTML)
+        await wait_msg.edit_text(
+            f"❖ <b>AURA // INGTH AI Coach</b>\n\n{reply}", parse_mode=ParseMode.HTML
+        )
     except Exception as exc:
         logger.exception("Coach error: %s", exc)
         await wait_msg.edit_text("⚠️ AI Coach abhi busy hai, 10 second baad try karo.")
@@ -846,8 +1048,26 @@ async def cmd_powerhour(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text("✅ Power Hour alert group me bhej diya gaya!")
 
 
+async def cmd_aistatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command: /aistatus (status) or /aistatus check (live probe all 5 keys)."""
+    if not update.effective_user or not update.message:
+        return
+    if ADMIN_IDS and update.effective_user.id not in ADMIN_IDS:
+        await update.message.reply_text("🔒 Sirf admin API pool status dekh sakta hai.")
+        return
+
+    if context.args and context.args[0].lower() == "check":
+        msg = await update.message.reply_text("🔍 Sabhi Gemini keys ka live quota check chal raha hai...")
+        lines = await gemini_pool.probe_all_keys()
+        await msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text(
+            gemini_pool.format_status(), parse_mode=ParseMode.HTML
+        )
+
+
 # ==============================================================================
-# GROUP LINK GATEKEEPER (Deletes unauthorized link-drops in the Supergroup)
+# GROUP LINK GATEKEEPER
 # ==============================================================================
 async def group_link_gatekeeper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
@@ -859,7 +1079,6 @@ async def group_link_gatekeeper(update: Update, context: ContextTypes.DEFAULT_TY
     if not VIDEO_URL_PATTERN.search(msg.text):
         return
 
-    # Delete raw link drop in group and guide user to /drop in DM
     try:
         await msg.delete()
         warn = await context.bot.send_message(
@@ -872,7 +1091,6 @@ async def group_link_gatekeeper(update: Update, context: ContextTypes.DEFAULT_TY
             ),
             parse_mode=ParseMode.HTML,
         )
-        # Auto-delete warning after 20 seconds to keep group aesthetic & clean
         await asyncio.sleep(20)
         await warn.delete()
     except Exception as exc:
@@ -898,12 +1116,11 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("rules", cmd_rules))
     app.add_handler(CommandHandler("powerhour", cmd_powerhour))
+    app.add_handler(CommandHandler("aistatus", cmd_aistatus))
 
-    # DM photo handler for AI Vision proof verification
     app.add_handler(
         MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_proof_photo)
     )
-    # Group link gatekeeper
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS,
