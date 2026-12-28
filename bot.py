@@ -77,6 +77,15 @@ NICHES = [
     "Art & Edits",
 ]
 
+NICHE_EXAMPLES = {
+    "Tech & AI": "Top 3 free AI tools jo 10 ghante ka kaam 5 minute me kar dein",
+    "Gaming": "Free Fire headshot sensitivity & secret 1v4 clutch trick",
+    "Vlogs & Lifestyle": "24 hours budget solo mini-vlog challenge",
+    "Comedy & Memes": "POV: Jab exam se ek raat pehle dost bole syllabus kitna hai",
+    "Education & Finance": "Students 500 per month se smart investing kaise start karein",
+    "Art & Edits": "Normal photo ko 30 sec me cinematic dark aesthetic reel me kaise badlein",
+}
+
 # Language Code -> (Button Label, Full Name for AI Prompt)
 LANGUAGES = {
     "hinglish": ("🇮🇳 Hinglish", "Hinglish (Hindi written in English script)"),
@@ -785,8 +794,10 @@ async def cb_niche_select(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     u = q.from_user
     row = await db.upsert_user(u.id, u.username or "", u.full_name, niche=niche)
     lang = extract_lang(row)
+    ex = NICHE_EXAMPLES.get(niche, NICHE_EXAMPLES["Tech & AI"])
     await q.edit_message_text(
-        t(lang, "niche_saved", niche=niche), parse_mode=ParseMode.HTML
+        f"{t(lang, 'niche_saved', niche=niche)}\n\n💡 <b>Example ({niche}):</b>\n<code>/coach {ex}</code>",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -957,10 +968,16 @@ async def cmd_coach(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user or not update.message:
         return
     topic = " ".join(context.args).strip()
-    if not topic:
-        await update.message.reply_text("❖ Usage: <code>/coach your reel idea or hook</code>", parse_mode=ParseMode.HTML)
-        return
     u = await db.get_user(update.effective_user.id)
+    if not topic:
+        niche = (u.get("niche") if u else None) or "Tech & AI"
+        ex = NICHE_EXAMPLES.get(niche, NICHE_EXAMPLES["Tech & AI"])
+        await update.message.reply_text(
+            f"❖ <b>AI Hook & Retention Coach ({niche})</b>\n\n"
+            f"Try sending:\n<code>/coach {ex}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
     lang = extract_lang(u)
     lang_name = LANGUAGES[lang][1]
     wait_msg = await update.message.reply_text("❖ AI Coach analyzing...")
