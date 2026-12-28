@@ -722,10 +722,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.message:
         return
-    u = await db.upsert_user(user.id, user.username or "", user.full_name)
-    lang = extract_lang(u)
+    await db.upsert_user(user.id, user.username or "", user.full_name)
+    first_name = user.first_name or "Creator"
+    intro = (
+        f"✦ <b>𝗔𝗨𝗥𝗔 // 𝗜𝗡𝗚𝗧𝗛 ᴀɪ</b> ✦\n\n"
+        f"Hey <b>{first_name}</b>! 👋\n"
+        "<i>Zero Spam • AI-Powered Creator Growth Engine</i>\n\n"
+        "🌐 <b>Choose your Language / अपनी भाषा चुनें / Выберите язык:</b>"
+    )
     await update.message.reply_text(
-        t(lang, "welcome"), parse_mode=ParseMode.HTML, reply_markup=lang_keyboard()
+        intro, parse_mode=ParseMode.HTML, reply_markup=lang_keyboard()
     )
 
 
@@ -762,8 +768,9 @@ async def cb_lang_select(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     u = q.from_user
     await db.upsert_user(u.id, u.username or "", u.full_name, social_handle=f"lang:{code}")
     label = LANGUAGES[code][0]
+    welcome_card = f"✅ <b>{label}</b>\n\n{t(code, 'welcome')}"
     await q.edit_message_text(
-        t(code, "lang_saved", lang=label),
+        welcome_card,
         parse_mode=ParseMode.HTML,
         reply_markup=niche_keyboard(),
     )
