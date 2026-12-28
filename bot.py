@@ -1,7 +1,16 @@
 """
 AURA // INGTH — AI Creator Growth Bot (@AuraIngthBot)
-Upgraded with 5-Key Gemini Auto-Failover Pool, Live Quota/Health Monitor (/aistatus),
-and Fastest-Model Cascade (gemini-2.5-flash-lite -> gemini-2.5-flash -> gemini-2.0-flash).
+Features:
+  - 5-Key Gemini Auto-Failover Pool + Fastest-Model Cascade + Live Health Check (/aistatus)
+  - 3:1 Fair Support Credit System + Group Link Gatekeeper
+  - Anti-Cheat Proof Engine:
+      1) 20-Second Minimum Watch Timer (/support -> /proof)
+      2) SHA-256 Duplicate Screenshot Blocker
+      3) Suspicious/Downloaded Filename Detector (for File/Document uploads)
+      4) Strict Gemini Vision System Prompt: IST Status-Bar Clock Check (±15 min),
+         Anti-Download/Anti-Crop Check & 5+ Word Genuine Comment Verification
+  - AI Hook, Caption & Retention Coach (/coach) & Collab Matchmaker (/collab)
+  - Dual DB: Supabase REST (Render Cloud) + SQLite fallback (Local/Termux)
 """
 
 import asyncio
@@ -14,7 +23,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -47,7 +56,6 @@ logger = logging.getLogger("AuraIngthBot")
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
-# Fastest models first (supports both Text & Vision)
 GEMINI_MODELS = [
     m.strip()
     for m in os.getenv(
@@ -71,6 +79,12 @@ ADMIN_IDS = {
 }
 
 CREDITS_PER_DROP = 3
+MIN_WATCH_SECONDS = int(os.getenv("MIN_WATCH_SECONDS", "20"))
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# Tracks when each user requested /support or last submitted a proof (in-memory timer)
+USER_WATCH_TIMERS: Dict[int, float] = {}
+
 NICHES = [
     "Tech & AI",
     "Gaming",
@@ -86,6 +100,40 @@ VIDEO_URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Filename heuristics for detecting downloaded/forwarded/edited files
+SUSPICIOUS_FILENAME_RE = re.compile(
+    r"(whatsapp|download|fb_img|pinterest|canva|picsart|snapseed|photoshop|"
+    r"edited|remini|telegram|received_|images\s*\(\d+\)|unnamed|fake|copy)",
+    re.IGNORECASE,
+)
+GENUINE_SCREENSHOT_NAME_RE = re.compile(
+    r"^(screenshot|screen_shot|scr_|img_\d{8}|photo_\d{4})",
+    re.IGNORECASE,
+)
+
+
+def inspect_filename(filename: Optional[str]) -> Dict[str, Any]:
+    """Checks uploaded file name to catch downloaded/forwarded/edited fake proofs."""
+    if not filename:
+        return {"blocked": False, "note": "Compressed photo (no filename metadata)."}
+    if SUSPICIOUS_FILENAME_RE.search(filename):
+        return {
+            "blocked": True,
+            "note": f"Suspicious downloaded/forwarded filename detected: '{filename}'",
+        }
+    if GENUINE_SCREENSHOT_NAME_RE.search(filename):
+        return {
+            "blocked": False,
+            "note": f"Filename matches native screenshot pattern: '{filename}'",
+        }
+    return {
+        "blocked": False,
+        "note": (
+            f"Non-standard filename '{filename}' (does not look like a native "
+            "Screenshot_YYYYMMDD file — inspect carefully for download/edit signs)."
+        ),
+    }
+
 
 # ==============================================================================
 # 5-KEY GEMINI POOL WITH AUTO-FAILOVER, COOLDOWN & HEALTH CHECKER
@@ -94,7 +142,7 @@ VIDEO_URL_PATTERN = re.compile(
 class KeySlot:
     name: str
     key: str
-    status: str = "READY"          # READY | OK | COOLDOWN | INVALID | ERROR
+    status: str = "READY"
     cooldown_until: float = 0.0
     ok_count: int = 0
     fail_count: int = 0
@@ -122,14 +170,12 @@ class GeminiKeyPool:
 
     def _load_keys(self) -> None:
         seen = set()
-        # 1. Load GEMINI_API_KEY_1 .. GEMINI_API_KEY_5
         for i in range(1, 6):
             val = os.getenv(f"GEMINI_API_KEY_{i}", "").strip()
             if val and val not in seen:
                 self.slots.append(KeySlot(name=f"KEY_{i}", key=val))
                 seen.add(val)
 
-        # 2. Also support comma-separated GEMINI_API_KEYS or single GEMINI_API_KEY
         extra_raw = os.getenv("GEMINI_API_KEYS", "")
         if os.getenv("GEMINI_API_KEY", "").strip():
             extra_raw = f"{os.getenv('GEMINI_API_KEY').strip()},{extra_raw}"
@@ -193,11 +239,6 @@ class GeminiKeyPool:
                             slot.fail_count += 1
                             slot.last_error = f"429 Quota ({model})"
                             last_err = slot.last_error
-                            logger.warning(
-                                "%s hit 429 quota on %s -> shifting to next key",
-                                slot.name,
-                                model,
-                            )
                             continue
 
                         if r.status_code in (401, 403):
@@ -205,11 +246,9 @@ class GeminiKeyPool:
                             slot.fail_count += 1
                             slot.last_error = f"{r.status_code} Invalid/Disabled Key"
                             last_err = slot.last_error
-                            logger.error("%s invalid (%d)", slot.name, r.status_code)
                             continue
 
                         if r.status_code == 404:
-                            # Model unavailable on this endpoint -> move to next model
                             last_err = f"404 Model {model} not available"
                             break
 
@@ -229,7 +268,6 @@ class GeminiKeyPool:
         raise RuntimeError(last_err)
 
     async def probe_all_keys(self) -> List[str]:
-        """Runs a live lightweight 1-word check on every configured key."""
         if not self.slots:
             return ["❌ Koi Gemini API key configured nahi hai."]
 
@@ -280,7 +318,7 @@ class GeminiKeyPool:
             return "❌ Koi bhi <code>GEMINI_API_KEY_1..5</code> set nahi hai."
         now = time.time()
         lines = [
-            "◈ <b>AURA // INGTH — Gemini 5-Key Pool</b>",
+            "◈ <b>AURA // INGTH — Gemini Key Pool</b>",
             f"• <b>Fastest Model Cascade:</b> <code>{' → '.join(GEMINI_MODELS)}</code>\n",
         ]
         for slot in self.slots:
@@ -306,7 +344,7 @@ gemini_pool = GeminiKeyPool()
 
 
 # ==============================================================================
-# DATABASE LAYER (Supabase REST for Cloud / SQLite fallback for Local/Termux)
+# DATABASE LAYER (Supabase REST / Local SQLite Fallback)
 # ==============================================================================
 class Database:
     def __init__(self) -> None:
@@ -656,7 +694,7 @@ db = Database()
 
 
 # ==============================================================================
-# AI HELPER FUNCTIONS (Uses 5-Key Pool Automatically)
+# AI HELPER FUNCTIONS (Strict Anti-Cheat Vision Prompt + 5-Key Pool)
 # ==============================================================================
 async def gemini_text(prompt: str) -> str:
     payload = {
@@ -666,22 +704,42 @@ async def gemini_text(prompt: str) -> str:
     return await gemini_pool.generate(payload, timeout=25)
 
 
-async def gemini_verify_screenshot(image_bytes: bytes) -> Dict[str, Any]:
+async def gemini_verify_screenshot(
+    image_bytes: bytes, mime_type: str, filename_note: str
+) -> Dict[str, Any]:
+    now_ist = datetime.now(IST)
+    time_24 = now_ist.strftime("%H:%M")
+    time_12 = now_ist.strftime("%I:%M %p").lstrip("0")
+    date_str = now_ist.strftime("%d %b %Y")
+
     b64_img = base64.b64encode(image_bytes).decode("utf-8")
-    instruction = (
-        "You are the strict anti-spam AI verifier for AURA // INGTH creator community. "
-        "Inspect this screenshot. Approve ONLY if it genuinely shows an Instagram Reel/Post "
-        "or YouTube Short/Video where the user has liked the video AND/OR posted a meaningful "
-        "comment (at least 4 words, not spam like 'Nice', 'OP', 'Sub4Sub', or only emojis). "
-        "Reject blank screens, chats, memes, cropped fakes, or low-effort 1-word comments. "
-        'Respond strictly in JSON: {"approved": true/false, "reason": "short 1-line Hinglish reason"}'
+    system_prompt = (
+        "You are the strict anti-cheat AI verifier for the AURA // INGTH creator community.\n"
+        f"CURRENT SERVER TIME (India/IST): {time_24} ({time_12}), Date: {date_str}.\n"
+        f"FILE METADATA CHECK: {filename_note}\n\n"
+        "Perform ALL 4 checks strictly before approving:\n"
+        "1. LIVE TIME CHECK: Look at the phone's top status-bar clock in the screenshot. "
+        "It MUST be a fresh screenshot taken within ±15 minutes of the current IST time "
+        f"({time_24} / {time_12}). If the status bar is cropped out/missing OR the phone clock "
+        "differs by more than 15 minutes (old screenshot), REJECT.\n"
+        "2. AUTHENTIC SCREENSHOT CHECK: Must be a genuine full-screen phone screenshot of "
+        "Instagram Reels/Post or YouTube Shorts/Video. REJECT if it looks downloaded from the web, "
+        "forwarded from WhatsApp/Telegram, gallery preview screenshot, edited/photoshopped, "
+        "or heavily cropped to hide the status bar or username.\n"
+        "3. GENUINE ENGAGEMENT CHECK: Must clearly show a Like (red/filled heart or thumbs up) "
+        "AND/OR a meaningful comment (at least 4-5 real words related to the video). "
+        "REJECT spam comments like 'Nice', 'OP', 'Good', 'Sub4Sub', or emoji-only comments.\n"
+        "4. DUPLICATE / REUSED SIGN CHECK: If it shows a gallery viewer UI, chat bubble border, "
+        "or download overlay, REJECT.\n\n"
+        'Respond strictly in JSON: {"approved": true/false, "detected_time": "HH:MM or none", '
+        '"reason": "short 1-line Hinglish reason"}'
     )
     payload = {
         "contents": [
             {
                 "parts": [
-                    {"text": instruction},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+                    {"text": system_prompt},
+                    {"inline_data": {"mime_type": mime_type, "data": b64_img}},
                 ]
             }
         ],
@@ -694,7 +752,11 @@ async def gemini_verify_screenshot(image_bytes: bytes) -> Dict[str, Any]:
     try:
         return json.loads(raw_text)
     except json.JSONDecodeError:
-        return {"approved": False, "reason": "Screenshot clear nahi tha, dobara bhejo."}
+        return {
+            "approved": False,
+            "detected_time": "none",
+            "reason": "Screenshot clear nahi tha ya time read nahi hua, fresh full screenshot bhejo.",
+        }
 
 
 # ==============================================================================
@@ -720,9 +782,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "✦ <b>Welcome to AURA // INGTH AI</b> ✦\n\n"
         "Chhote creators ka AI-powered growth circle — <b>Zero Spam, 100% Real Reach</b>.\n\n"
         "<b>3:1 System kaise kaam karta hai:</b>\n"
-        "1️⃣ <code>/support</code> se apne niche ke 3 videos lo\n"
-        "2️⃣ Full watch + meaningful comment karo aur screenshot yahin bhejo (<code>/proof</code>)\n"
-        "3️⃣ AI verify karke <b>+1 Credit</b> dega\n"
+        "1️⃣ <code>/support</code> se apne niche ke 3 videos lo (Watch timer start hoga)\n"
+        "2️⃣ Video poora dekho + meaningful comment karo, phir <b>fresh full screenshot</b> "
+        "(top clock visible) yahin bhejo\n"
+        "3️⃣ AI time + authenticity verify karke <b>+1 Credit</b> dega\n"
         "4️⃣ <b>3 Credits</b> hote hi <code>/drop &lt;link&gt;</code> se apna video boost karo!\n\n"
         "👇 <b>Start karne ke liye apna Niche select karo:</b>"
     )
@@ -787,13 +850,17 @@ async def cmd_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    # Start the watch timer for this user
+    USER_WATCH_TIMERS[update.effective_user.id] = time.time()
+
     lines = [f"⚡ <b>Support Queue ({u['niche']})</b>\n"]
     for idx, v in enumerate(videos, 1):
         handle = f"@{v['username']}" if v.get("username") else "Creator"
         lines.append(f"{idx}. {handle} ({v['niche']})\n{v['url']}\n")
     lines.append(
-        "✧ <b>Rule:</b> Video poora dekho + kam se kam 5 words ka genuine comment karo, "
-        "phir screenshot yahin DM me bhejo <b>+1 Credit</b> ke liye!"
+        f"⏱️ <b>Watch Timer Started ({MIN_WATCH_SECONDS}s min):</b>\n"
+        "Video poora dekho + 5+ words ka genuine comment karo, phir <b>uncropped fresh screenshot</b> "
+        "(jisme upar phone ka time dikh raha ho) yahin DM me bhejo <b>+1 Credit</b> ke liye!"
     )
     await update.message.reply_text(
         "\n".join(lines),
@@ -806,41 +873,88 @@ async def cmd_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     await update.message.reply_text(
-        "✧ Apna <b>Like + Meaningful Comment</b> wala screenshot seedha is chat me "
-        "<b>Photo</b> ke roop me bhejo. AI verify karke <b>+1 Credit</b> add kar dega!"
+        "✧ Apna <b>Fresh Full Screenshot</b> (upar phone ka live time visible hona chahiye, "
+        "cropped ya downloaded image reject hogi) seedha is chat me bhejo. "
+        f"Pehle <code>/support</code> lekar kam se kam <b>{MIN_WATCH_SECONDS} sec</b> video zaroor dekho!"
     )
 
 
-async def handle_proof_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user or not update.message.photo:
+async def handle_proof_submission(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles both Photo and Image Document uploads in DM with timer, filename, hash & AI time check."""
+    msg = update.message
+    user = update.effective_user
+    if not msg or not user:
         return
     if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE:
         return
 
-    user = update.effective_user
+    # 1. Watch-Time Timer Check (prevents instant skip / fake rapid proof spam)
+    now_ts = time.time()
+    last_ts = USER_WATCH_TIMERS.get(user.id)
+    if last_ts is not None:
+        elapsed = int(now_ts - last_ts)
+        if elapsed < MIN_WATCH_SECONDS:
+            rem = MIN_WATCH_SECONDS - elapsed
+            await msg.reply_text(
+                f"⏱️ <b>Itni jaldi nahi!</b> Video poora dekho — abhi <b>{rem} seconds</b> "
+                "baaki hain watch timer complete hone me. Phir fresh screenshot bhejo.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+    # 2. Extract file + inspect filename if sent as Document
+    filename: Optional[str] = None
+    mime_type = "image/jpeg"
+    if msg.document:
+        filename = msg.document.file_name
+        mime_type = msg.document.mime_type or "image/png"
+        file_id = msg.document.file_id
+    elif msg.photo:
+        file_id = msg.photo[-1].file_id
+    else:
+        return
+
+    fname_check = inspect_filename(filename)
+    if fname_check["blocked"]:
+        await msg.reply_text(
+            f"🚫 <b>Fake/Downloaded File Detected!</b>\n"
+            f"• Reason: {fname_check['note']}\n"
+            "Downloaded ya WhatsApp forwarded photo allowed nahi hai—apne phone se seedha "
+            "<b>fresh screenshot</b> lekar bhejo.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     u = await db.get_user(user.id)
     if not u:
         await db.upsert_user(user.id, user.username or "", user.full_name)
 
-    wait_msg = await update.message.reply_text("🔍 AI screenshot verify kar raha hai...")
+    wait_msg = await msg.reply_text("🔍 AI live time, authenticity aur duplicate check kar raha hai...")
     try:
-        photo = update.message.photo[-1]
-        tg_file = await context.bot.get_file(photo.file_id)
+        tg_file = await context.bot.get_file(file_id)
         image_bytes = bytes(await tg_file.download_as_bytearray())
         img_hash = hashlib.sha256(image_bytes).hexdigest()
 
+        # 3. Duplicate Screenshot Hash Check
         if await db.proof_hash_exists(img_hash):
             await wait_msg.edit_text(
-                "❌ Yeh screenshot pehle hi submit ho chuka hai. Naya support screenshot bhejo."
+                "❌ <b>Duplicate Screenshot!</b> Yeh screenshot pehle hi submit ho chuka hai. "
+                "Nayi video support karke fresh screenshot bhejo.",
+                parse_mode=ParseMode.HTML,
             )
             return
 
-        result = await gemini_verify_screenshot(image_bytes)
+        # 4. Gemini Vision Anti-Cheat Verification (Live IST Clock + Crop + Comment Quality)
+        result = await gemini_verify_screenshot(image_bytes, mime_type, fname_check["note"])
         if result.get("approved"):
             await db.save_proof(user.id, img_hash, result.get("reason", "Approved"))
             new_balance = await db.update_credits(
                 user.id, delta_credits=1, delta_supports=1
             )
+            # Reset timer for next video so user must watch next video >= MIN_WATCH_SECONDS too
+            USER_WATCH_TIMERS[user.id] = time.time()
+
+            detected_t = result.get("detected_time", "Verified")
             extra = (
                 "\n\n🔥 <b>3 Credits pure ho gaye!</b> Ab <code>/drop &lt;video_link&gt;</code> use kar sakte ho."
                 if new_balance >= CREDITS_PER_DROP
@@ -848,15 +962,18 @@ async def handle_proof_photo(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
             await wait_msg.edit_text(
                 f"✅ <b>Proof Verified! +1 Credit Added</b>\n"
-                f"• Note: {result.get('reason', 'Genuine support')}\n"
-                f"• Total Credits: <b>{new_balance}</b>{extra}",
+                f"• <b>Time Match:</b> <code>{detected_t}</code>\n"
+                f"• <b>Note:</b> {result.get('reason', 'Genuine support')}\n"
+                f"• <b>Total Credits:</b> <b>{new_balance}</b>{extra}",
                 parse_mode=ParseMode.HTML,
             )
         else:
+            detected_t = result.get("detected_time", "none")
             await wait_msg.edit_text(
                 f"❌ <b>Proof Rejected</b>\n"
-                f"• Reason: {result.get('reason', 'Clear like + 5-word comment nahi dikha')}\n"
-                "Genuine watch + comment ke saath clear screenshot bhejo.",
+                f"• <b>Detected Clock:</b> <code>{detected_t}</code>\n"
+                f"• <b>Reason:</b> {result.get('reason', 'Fresh uncropped screenshot + genuine comment nahi mila')}\n\n"
+                "Tip: Full uncropped screenshot (upar phone ka live time dikhe) + 5-word comment bhejo.",
                 parse_mode=ParseMode.HTML,
             )
     except Exception as exc:
@@ -907,7 +1024,7 @@ async def cmd_drop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"▲ <b>NEW BOOST DROP — {u['niche']}</b>\n\n"
         f"• <b>Creator:</b> @{user.username if user.username else user.full_name}\n"
         f"• <b>Video:</b> {video_url}\n\n"
-        "⚡ <i>Full watch + 5-word genuine comment karo aur @AuraIngthBot pe screenshot bhejkar +1 Credit lo!</i>"
+        "⚡ <i>Full watch + 5-word genuine comment karo aur @AuraIngthBot pe fresh screenshot bhejkar +1 Credit lo!</i>"
     )
 
     await update.message.reply_text(
@@ -1020,9 +1137,9 @@ async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "⌁ <b>AURA // INGTH — 3:1 Fair Growth Rules</b>\n\n"
         "1. Bina <b>3 Credits</b> ke group me direct video link daalna mana hai (auto-delete hoga).\n"
-        "2. Video <b>poora (100% watch time)</b> dekho aur 5+ words ka genuine comment karo.\n"
-        "3. 'Nice', '🔥🔥', ya 'Sub4Sub' spam comments AI reject kar dega.\n"
-        "4. Duplicate screenshot submit karne par warning/ban mil sakta hai.\n"
+        f"2. Video kam se kam <b>{MIN_WATCH_SECONDS} sec+</b> (100% watch time) dekho aur 5+ words ka genuine comment karo.\n"
+        "3. Screenshot <b>fresh & uncropped</b> hona chahiye (top phone clock live IST time se ±15 min match karega).\n"
+        "4. Downloaded, WhatsApp-forwarded, ya duplicate screenshots AI turant reject karega.\n"
         "5. Daily <b>Power Hour</b> me active raho maximum organic push ke liye!",
         parse_mode=ParseMode.HTML,
     )
@@ -1049,7 +1166,6 @@ async def cmd_powerhour(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def cmd_aistatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin command: /aistatus (status) or /aistatus check (live probe all 5 keys)."""
     if not update.effective_user or not update.message:
         return
     if ADMIN_IDS and update.effective_user.id not in ADMIN_IDS:
@@ -1086,7 +1202,7 @@ async def group_link_gatekeeper(update: Update, context: ContextTypes.DEFAULT_TY
             message_thread_id=msg.message_thread_id,
             text=(
                 f"🔒 {user.mention_html()}, direct link drop allowed nahi hai!\n"
-                "Pehle @AuraIngthBot me <b>3 Credits</b> earn karo (<code>/support</code> → screenshot) "
+                "Pehle @AuraIngthBot me <b>3 Credits</b> earn karo (<code>/support</code> → fresh screenshot) "
                 "phir <code>/drop &lt;link&gt;</code> se officially post karo."
             ),
             parse_mode=ParseMode.HTML,
@@ -1118,8 +1234,12 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("powerhour", cmd_powerhour))
     app.add_handler(CommandHandler("aistatus", cmd_aistatus))
 
+    # Accepts both compressed Photos and uncompressed Image Documents in DM
     app.add_handler(
-        MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_proof_photo)
+        MessageHandler(
+            (filters.PHOTO | filters.Document.IMAGE) & filters.ChatType.PRIVATE,
+            handle_proof_submission,
+        )
     )
     app.add_handler(
         MessageHandler(
