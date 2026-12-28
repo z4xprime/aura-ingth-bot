@@ -1080,24 +1080,79 @@ async def cmd_aistatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(gemini_pool.format_status(), parse_mode=ParseMode.HTML)
 
 
+ABUSE_WARNINGS: Dict[int, int] = {}
+
+
+async def is_abusive_message(text: str) -> bool:
+    prompt = (
+        "You are a strict multilingual Telegram group moderator for a creator community. "
+        "Decide if the following message contains profanity, swear words, slurs, sexual abuse, "
+        "or harsh personal insults in ANY language (Hindi, Hinglish, English, Marathi, Tamil, "
+        "Russian, Telugu, Bengali, etc., including censored or spaced spellings). "
+        "Do NOT flag normal friendly creator/gaming talk (like 'killer edit', 'insane headshot'). "
+        'Reply strictly in JSON: {"abusive": true/false}\n'
+        f"Message: {text[:300]}"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 20, "responseMimeType": "application/json"},
+    }
+    try:
+        raw = await gemini_pool.generate(payload, timeout=10)
+        return bool(json.loads(raw).get("abusive", False))
+    except Exception:
+        return False
+
+
 async def group_link_gatekeeper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg, user = update.message, update.effective_user
     if not msg or not user or not msg.text or user.id in ADMIN_IDS:
         return
-    if not VIDEO_URL_PATTERN.search(msg.text):
+
+    # 1. Unauthorized video link gatekeeper
+    if VIDEO_URL_PATTERN.search(msg.text):
+        try:
+            await msg.delete()
+            warn = await context.bot.send_message(
+                chat_id=msg.chat_id,
+                message_thread_id=msg.message_thread_id,
+                text=f"🔒 {user.mention_html()}, earn <b>3 Credits</b> in @AuraIngthBot (<code>/support</code>) before posting links!",
+                parse_mode=ParseMode.HTML,
+            )
+            await asyncio.sleep(20)
+            await warn.delete()
+        except Exception as exc:
+            logger.warning("Gatekeeper error: %s", exc)
         return
-    try:
-        await msg.delete()
-        warn = await context.bot.send_message(
-            chat_id=msg.chat_id,
-            message_thread_id=msg.message_thread_id,
-            text=f"🔒 {user.mention_html()}, earn <b>3 Credits</b> in @AuraIngthBot (<code>/support</code>) before posting links!",
-            parse_mode=ParseMode.HTML,
-        )
-        await asyncio.sleep(20)
-        await warn.delete()
-    except Exception as exc:
-        logger.warning("Gatekeeper error: %s", exc)
+
+    # 2. Multilingual AI Anti-Abuse Filter (1st Warning -> 2nd Strike Auto-Ban)
+    if len(msg.text.strip()) >= 2 and await is_abusive_message(msg.text):
+        try:
+            await msg.delete()
+            strikes = ABUSE_WARNINGS.get(user.id, 0) + 1
+            ABUSE_WARNINGS[user.id] = strikes
+            if strikes >= 2:
+                await context.bot.ban_chat_member(chat_id=msg.chat_id, user_id=user.id)
+                notice = await context.bot.send_message(
+                    chat_id=msg.chat_id,
+                    message_thread_id=msg.message_thread_id,
+                    text=f"🚫 {user.mention_html()} has been <b>auto-banned</b> for repeated abusive language.",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                notice = await context.bot.send_message(
+                    chat_id=msg.chat_id,
+                    message_thread_id=msg.message_thread_id,
+                    text=(
+                        f"⚠️ <b>Warning 1/2</b> — {user.mention_html()}, abusive language is strictly "
+                        "prohibited in <b>AURA // INGTH</b>. Next strike = instant auto-ban!"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            await asyncio.sleep(20)
+            await notice.delete()
+        except Exception as exc:
+            logger.warning("Anti-abuse moderation error (ensure bot has Delete + Ban rights): %s", exc)
 
 
 def build_app() -> Application:
