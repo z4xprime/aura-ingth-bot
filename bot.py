@@ -7,6 +7,7 @@ Anti-Cheat (20s Watch Timer, Live Clock Check, Filename Blocker, SHA-256 Duplica
 import asyncio
 import base64
 import hashlib
+import html
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("AuraIngthBot")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ==============================================================================
 # CONFIGURATION
@@ -732,7 +734,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or not update.message:
         return
     await db.upsert_user(user.id, user.username or "", user.full_name)
-    first_name = user.first_name or "Creator"
+    first_name = html.escape(user.first_name or "Creator")
     intro = (
         f"✦ <b>𝗔𝗨𝗥𝗔 // 𝗜𝗡𝗚𝗧𝗛 ᴀɪ</b> ✦\n\n"
         f"Hey <b>{first_name}</b>! 👋\n"
@@ -813,7 +815,7 @@ async def cmd_credits(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     status = "🔥 Ready to <code>/drop</code>!" if needed == 0 else f"⚡ Need <b>{needed}</b> more credit(s) to drop."
     await update.message.reply_text(
         f"◈ <b>AURA // INGTH — Creator Card</b>\n\n"
-        f"• <b>Creator:</b> {u['full_name']}\n"
+        f"• <b>Creator:</b> {html.escape(str(u['full_name']))}\n"
         f"• <b>Language:</b> {lang_label} (<code>/lang</code>)\n"
         f"• <b>Niche:</b> {u['niche'] or 'Not set (/start)'}\n"
         f"• <b>Credits:</b> <code>{u['credits']}</code>\n"
@@ -1032,7 +1034,7 @@ async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines = ["★ <b>AURA // INGTH — Top Supporters</b>\n"]
     for idx, row in enumerate(leaders):
         icon = medals[idx] if idx < 3 else f"{idx + 1}."
-        name = f"@{row['username']}" if row.get("username") else row["full_name"]
+        name = html.escape(f"@{row['username']}" if row.get("username") else str(row["full_name"]))
         lines.append(f"{icon} {name} — <b>{row['total_supports']}</b> supports")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
