@@ -275,15 +275,39 @@ def inspect_filename(filename: Optional[str]) -> Dict[str, Any]:
     }
 
 
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "10"))
+FOUNDING_LIMIT = int(os.getenv("FOUNDING_LIMIT", "30"))
+REFS_FOR_BONUS = 2
+REF_BONUS_CREDITS = 3
+
+
+def parse_meta(raw: Optional[str]) -> Dict[str, str]:
+    meta: Dict[str, str] = {}
+    for part in (raw or "").split("|"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            meta[k.strip()] = v.strip()
+    return meta
+
+
+def encode_meta(meta: Dict[str, str]) -> str:
+    return "|".join(f"{k}:{v}" for k, v in meta.items() if v != "")
+
+
 def extract_lang(user_row: Optional[Dict[str, Any]]) -> str:
     if not user_row:
         return "hinglish"
-    raw = (user_row.get("social_handle") or "").strip()
-    if raw.startswith("lang:"):
-        code = raw.split("lang:", 1)[1].strip()
-        if code in LANGUAGES:
-            return code
-    return "hinglish"
+    code = parse_meta(user_row.get("social_handle")).get("lang", "hinglish")
+    return code if code in LANGUAGES else "hinglish"
+
+
+def extract_refs(user_row: Optional[Dict[str, Any]]) -> int:
+    if not user_row:
+        return 0
+    try:
+        return int(parse_meta(user_row.get("social_handle")).get("refs", "0"))
+    except ValueError:
+        return 0
 
 
 def t(lang: str, key: str, **kwargs: Any) -> str:
@@ -648,6 +672,61 @@ class Database:
             return dict(row) if row else None
 
 
+    async def count_users(self) -> int:
+        if self.use_supabase:
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/users",
+                    headers=self._sb_headers(),
+                    params={"select": "user_id", "limit": 1000},
+                )
+                r.raise_for_status()
+                return len(r.json())
+        with sqlite3.connect(self.sqlite_path) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+    async def count_videos(self) -> int:
+        if self.use_supabase:
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/videos",
+                    headers=self._sb_headers(),
+                    params={"select": "id", "limit": 5000},
+                )
+                r.raise_for_status()
+                return len(r.json())
+        with sqlite3.connect(self.sqlite_path) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0])
+
+    async def get_recent_videos(self, limit: int = 10) -> List[Dict[str, Any]]:
+        if self.use_supabase:
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/videos",
+                    headers=self._sb_headers(),
+                    params={"order": "id.desc", "limit": limit},
+                )
+                r.raise_for_status()
+                return r.json()
+        with sqlite3.connect(self.sqlite_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute("SELECT * FROM videos ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+    async def set_social_handle(self, user_id: int, social_handle: str) -> None:
+        if self.use_supabase:
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.patch(
+                    f"{SUPABASE_URL}/rest/v1/users",
+                    headers=self._sb_headers(),
+                    params={"user_id": f"eq.{user_id}"},
+                    json={"social_handle": social_handle},
+                )
+                r.raise_for_status()
+            return
+        with sqlite3.connect(self.sqlite_path) as conn:
+            conn.execute("UPDATE users SET social_handle=? WHERE user_id=?", (social_handle, user_id))
+
+
 db = Database()
 
 
@@ -733,12 +812,72 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.message:
         return
-    await db.upsert_user(user.id, user.username or "", user.full_name)
+    existing = await db.get_user(user.id)
+    is_new = existing is None
+    meta = parse_meta(existing.get("social_handle") if existing else None)
+    if "lang" not in meta:
+        meta["lang"] = "hinglish"
+
+    ref_notice = ""
+    if is_new and context.args and context.args[0].startswith("ref_"):
+        raw_ref = context.args[0].split("ref_", 1)[1].strip()
+        if raw_ref.isdigit() and int(raw_ref) != user.id:
+            ref_id = int(raw_ref)
+            referrer = await db.get_user(ref_id)
+            if referrer:
+                meta["refby"] = str(ref_id)
+                rmeta = parse_meta(referrer.get("social_handle"))
+                if "lang" not in rmeta:
+                    rmeta["lang"] = extract_lang(referrer)
+                new_refs = extract_refs(referrer) + 1
+                rmeta["refs"] = str(new_refs)
+                await db.set_social_handle(ref_id, encode_meta(rmeta))
+                if new_refs % REFS_FOR_BONUS == 0:
+                    bal = await db.update_credits(ref_id, delta_credits=REF_BONUS_CREDITS)
+                    try:
+                        await context.bot.send_message(
+                            chat_id=ref_id,
+                            text=(
+                                f"🎉 <b>Referral Milestone Unlocked!</b>\n"
+                                f"<b>{new_refs}</b> creators joined via your link — "
+                                f"<b>+{REF_BONUS_CREDITS} Priority Credits</b> added! (Total: <b>{bal}</b>)\n"
+                                "Use <code>/drop &lt;link&gt;</code> now! 🚀"
+                            ),
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    rem = REFS_FOR_BONUS - (new_refs % REFS_FOR_BONUS)
+                    try:
+                        await context.bot.send_message(
+                            chat_id=ref_id,
+                            text=(
+                                f"👋 <b>1 New Creator Joined via Your Link!</b> (Total: <b>{new_refs}</b>)\n"
+                                f"Invite <b>{rem}</b> more creator to unlock <b>+{REF_BONUS_CREDITS} Priority Credits</b>! (<code>/invite</code>)"
+                            ),
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except Exception:
+                        pass
+
+    await db.upsert_user(user.id, user.username or "", user.full_name, social_handle=encode_meta(meta))
+
+    if is_new:
+        total_u = await db.count_users()
+        if total_u <= FOUNDING_LIMIT:
+            await db.update_credits(user.id, delta_credits=CREDITS_PER_DROP)
+            ref_notice = (
+                f"\n🎁 <b>Founding Member #{total_u}/{FOUNDING_LIMIT} Bonus:</b> "
+                f"<b>+{CREDITS_PER_DROP} Free Credits</b> unlocked so you can <code>/drop</code> right away!"
+            )
+
     first_name = html.escape(user.first_name or "Creator")
     intro = (
         f"✦ <b>𝗔𝗨𝗥𝗔 // 𝗜𝗡𝗚𝗧𝗛 ᴀɪ</b> ✦\n\n"
         f"Hey <b>{first_name}</b>! 👋\n"
-        "<i>Zero Spam • AI-Powered Creator Growth Engine</i>\n\n"
+        "<i>Zero Spam • AI-Powered Creator Growth Engine</i>"
+        f"{ref_notice}\n\n"
         "🌐 <b>Choose your Language / अपनी भाषा चुनें / Выберите язык:</b>"
     )
     await update.message.reply_text(
@@ -777,7 +916,10 @@ async def cb_lang_select(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if code not in LANGUAGES:
         code = "hinglish"
     u = q.from_user
-    await db.upsert_user(u.id, u.username or "", u.full_name, social_handle=f"lang:{code}")
+    existing_u = await db.get_user(u.id)
+    umeta = parse_meta(existing_u.get("social_handle") if existing_u else None)
+    umeta["lang"] = code
+    await db.upsert_user(u.id, u.username or "", u.full_name, social_handle=encode_meta(umeta))
     label = LANGUAGES[code][0]
     welcome_card = f"✅ <b>{label}</b>\n\n{t(code, 'welcome')}"
     await q.edit_message_text(
@@ -819,7 +961,7 @@ async def cmd_credits(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         f"• <b>Language:</b> {lang_label} (<code>/lang</code>)\n"
         f"• <b>Niche:</b> {u['niche'] or 'Not set (/start)'}\n"
         f"• <b>Credits:</b> <code>{u['credits']}</code>\n"
-        f"• <b>Supports:</b> <code>{u['total_supports']}</code> | <b>Drops:</b> <code>{u['total_drops']}</code>\n\n"
+        f"• <b>Supports:</b> <code>{u['total_supports']}</code> | <b>Drops:</b> <code>{u['total_drops']}</code> | <b>Invites:</b> <code>{extract_refs(u)}</code>\n\n"
         f"{status}",
         parse_mode=ParseMode.HTML,
     )
@@ -834,7 +976,15 @@ async def cmd_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     videos = await db.get_videos_to_support(update.effective_user.id, u["niche"], limit=3)
     if not videos:
-        await update.message.reply_text("No videos in queue yet! Be the first to drop once videos arrive.")
+        total_v = await db.count_videos()
+        pos = total_v % BATCH_SIZE
+        await update.message.reply_text(
+            f"⏳ <b>Founding Batch filling up ({pos}/{BATCH_SIZE})!</b>\n\n"
+            "• Have credits? Use <code>/drop &lt;link&gt;</code> to lock your slot!\n"
+            "• Share your <code>/invite</code> link (2 invites = <b>+3 Priority Credits</b>).\n"
+            f"⚡ Once <b>{BATCH_SIZE} creators</b> join, Power Hour auto-starts &amp; notifies everyone!",
+            parse_mode=ParseMode.HTML,
+        )
         return
     USER_WATCH_TIMERS[update.effective_user.id] = time.time()
     lines = [f"⚡ <b>Support Queue ({u['niche']})</b>\n"]
@@ -958,12 +1108,71 @@ async def cmd_drop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• <b>Video:</b> {video_url}\n\n"
         "⚡ <i>Full watch + 5-word genuine comment → send fresh screenshot to @AuraIngthBot for +1 Credit!</i>"
     )
-    await update.message.reply_text(f"🚀 <b>Video is LIVE!</b> Remaining Credits: <b>{new_credits}</b>", parse_mode=ParseMode.HTML)
+    total_v = await db.count_videos()
+    batch_num = ((total_v - 1) // BATCH_SIZE) + 1
+    pos_in_batch = ((total_v - 1) % BATCH_SIZE) + 1
+    me = await context.bot.get_me()
+    bot_uname = me.username or "AuraIngthBot"
+    ref_link = f"https://t.me/{bot_uname}?start=ref_{user.id}"
+
+    if pos_in_batch < BATCH_SIZE:
+        batch_msg = (
+            f"🚀 <b>Video Locked in Batch #{batch_num} ({pos_in_batch}/{BATCH_SIZE})!</b>\n"
+            f"• <b>Remaining Credits:</b> <b>{new_credits}</b>\n"
+            f"• <b>Auto-Boost Trigger:</b> Jaise hi <b>{BATCH_SIZE} creators</b> poore honge, "
+            "bot sabko automatically Power Hour alert bhej dega!\n\n"
+            f"⚡ <b>Fill Batch Faster (+3 Priority Credits per 2 invites):</b>\n<code>{ref_link}</code>"
+        )
+    else:
+        batch_msg = (
+            f"🔥 <b>BATCH #{batch_num} FULL ({BATCH_SIZE}/{BATCH_SIZE}) — POWER HOUR AUTO-STARTED!</b>\n"
+            f"• <b>Remaining Credits:</b> <b>{new_credits}</b>\n"
+            "Sab creators ko notification bhej di gayi hai! Run <code>/support</code> now! 🚀"
+        )
+
+    await update.message.reply_text(batch_msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+    if pos_in_batch == BATCH_SIZE:
+        batch_videos = await db.get_recent_videos(BATCH_SIZE)
+        notified: set = set()
+        for bv in batch_videos:
+            b_uid = int(bv["user_id"])
+            if b_uid in notified or b_uid == user.id:
+                continue
+            notified.add(b_uid)
+            try:
+                await context.bot.send_message(
+                    chat_id=b_uid,
+                    text=(
+                        f"🔥 <b>BATCH #{batch_num} IS FULL ({BATCH_SIZE}/{BATCH_SIZE})!</b>\n\n"
+                        "⚡ <b>Power Hour AUTO-STARTED!</b>\n"
+                        "Run <code>/support</code> right now to support your batch creators &amp; earn credits for your next drop!"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+
     if GROUP_CHAT_ID:
         try:
             await context.bot.send_message(chat_id=int(GROUP_CHAT_ID), text=boost_card, parse_mode=ParseMode.HTML)
         except Exception as exc:
             logger.warning("Group post failed: %s", exc)
+
+    lang = extract_lang(u)
+    lang_name = LANGUAGES[lang][1]
+    try:
+        tip = await gemini_text(
+            f"You are an Instagram Reels & YouTube Shorts growth coach. Reply strictly in {lang_name} "
+            f"(under 120 words, plain clean text) for a small creator in the '{u['niche']}' niche who just dropped a new video ({video_url}). "
+            "Give:\n1. 1 Scroll-Stopping Hook tip for their pinned comment\n2. 1 High-CTA Caption\n3. 5 Targeted Niche Hashtags"
+        )
+        await update.message.reply_text(
+            f"❖ <b>Instant AI Boost Tip ({u['niche']})</b>\n\n{html.escape(tip)}",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as exc:
+        logger.warning("Auto AI tip skipped: %s", exc)
 
 
 async def cmd_coach(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1037,6 +1246,26 @@ async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         name = html.escape(f"@{row['username']}" if row.get("username") else str(row["full_name"]))
         lines.append(f"{icon} {name} — <b>{row['total_supports']}</b> supports")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not update.message:
+        return
+    user = update.effective_user
+    u = await db.get_user(user.id) or await db.upsert_user(user.id, user.username or "", user.full_name)
+    refs = extract_refs(u)
+    rem = REFS_FOR_BONUS - (refs % REFS_FOR_BONUS)
+    me = await context.bot.get_me()
+    bot_uname = me.username or "AuraIngthBot"
+    ref_link = f"https://t.me/{bot_uname}?start=ref_{user.id}"
+    await update.message.reply_text(
+        f"🔗 <b>AURA // INGTH — Auto-Referral System</b>\n\n"
+        f"• <b>Your Invites:</b> <code>{refs}</code>\n"
+        f"• <b>Next Reward:</b> Invite <b>{rem}</b> more creator(s) → <b>+{REF_BONUS_CREDITS} Priority Credits</b>!\n\n"
+        f"👇 <b>Your Personal Invite Link (Tap to Copy):</b>\n<code>{ref_link}</code>",
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
 
 
 async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1173,6 +1402,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("coach", cmd_coach))
     app.add_handler(CommandHandler("collab", cmd_collab))
     app.add_handler(CommandHandler("top", cmd_top))
+    app.add_handler(CommandHandler("invite", cmd_invite))
     app.add_handler(CommandHandler("rules", cmd_rules))
     app.add_handler(CommandHandler("powerhour", cmd_powerhour))
     app.add_handler(CommandHandler("aistatus", cmd_aistatus))
